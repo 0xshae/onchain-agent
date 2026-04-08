@@ -1,0 +1,163 @@
+name: Auto Atomic Commit
+
+on:
+  # Runs every 3 minutes while you're actively working — tweak to taste
+  schedule:
+    - cron: "*/3 * * * *"
+
+  # Also lets you trigger it manually from the Actions tab
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  auto-commit:
+    runs-on: ubuntu-latest
+
+    steps:
+      # ── 1. Check out the full history so we can diff properly ──────────────
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0          # full history needed for accurate diffs
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      # ── 2. Configure git identity ──────────────────────────────────────────
+      - name: Configure git identity
+        run: |
+          git config user.name  "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+
+      # ── 3. Bail out early if there's nothing to commit ────────────────────
+      - name: Check for changes
+        id: check
+        run: |
+          if git diff --quiet && git diff --cached --quiet; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "changed=true"  >> "$GITHUB_OUTPUT"
+          fi
+
+      # ── 4. Stage & commit each changed file individually (atomic) ─────────
+      - name: Create atomic commits
+        if: steps.check.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+
+          # ------------------------------------------------------------------ #
+          # Human-like commit message generator                                 #
+          # Picks a verb + context based on what actually changed in the file   #
+          # ------------------------------------------------------------------ #
+          generate_message() {
+            local file="$1"
+            local status="$2"   # A=added  M=modified  D=deleted  R=renamed
+
+            local basename
+            basename="$(basename "$file")"
+            local ext="${basename##*.}"
+            local name="${basename%.*}"
+
+            # ---------- deleted files ----------
+            if [[ "$status" == "D" ]]; then
+              echo "remove $basename"
+              return
+            fi
+
+            # ---------- brand-new files ----------
+            if [[ "$status" == "A" ]]; then
+              case "$ext" in
+                md|txt|rst)         echo "add $basename docs" ;;
+                yml|yaml)           echo "add $basename workflow" ;;
+                json)               echo "add $basename config" ;;
+                ts|tsx)             echo "add $name component" ;;
+                js|jsx)             echo "add $name module" ;;
+                py)                 echo "add $name script" ;;
+                sh|bash)            echo "add $name shell script" ;;
+                css|scss|sass)      echo "add styles for $name" ;;
+                sql)                echo "add $name migration" ;;
+                Dockerfile|docker*) echo "add Dockerfile" ;;
+                *)                  echo "add $basename" ;;
+              esac
+              return
+            fi
+
+            # ---------- modified files — inspect the diff for intent ----------
+            local diff
+            diff="$(git diff HEAD -- "$file" 2>/dev/null || git diff --cached -- "$file" 2>/dev/null || true)"
+
+            local added removed
+            added="$(echo "$diff"  | grep -c '^+[^+]' || true)"
+            removed="$(echo "$diff" | grep -c '^-[^-]' || true)"
+
+            # Keyword sniffing in the diff for semantic verbs
+            local verb="update"
+            if echo "$diff" | grep -qiE '^\+.*(fix|bug|error|issue|crash|broken|wrong|typo)'; then
+              verb="fix"
+            elif echo "$diff" | grep -qiE '^\+.*(refactor|clean|simplify|reorgani[sz]e|restructure)'; then
+              verb="refactor"
+            elif echo "$diff" | grep -qiE '^\+.*(test|spec|describe|it\()'; then
+              verb="add tests for"
+            elif echo "$diff" | grep -qiE '^\+.*(doc|comment|#|\/\/)'; then
+              verb="document"
+            elif echo "$diff" | grep -qiE '^\+.*(style|format|indent|spacing|prettier|lint)'; then
+              verb="format"
+            elif echo "$diff" | grep -qiE '^\+.*(TODO|FIXME|HACK|NOTE)'; then
+              verb="note"
+            elif [[ "$added" -gt 20 && "$removed" -lt 5 ]]; then
+              verb="expand"
+            elif [[ "$removed" -gt 20 && "$added" -lt 5 ]]; then
+              verb="trim"
+            elif [[ "$added" -gt 0 && "$removed" -gt 0 ]]; then
+              verb="rework"
+            fi
+
+            # File-type flavour
+            case "$ext" in
+              md|txt|rst)         echo "$verb $name docs" ;;
+              yml|yaml)           echo "$verb $basename config" ;;
+              json)               echo "$verb $name settings" ;;
+              ts|tsx|js|jsx)      echo "$verb $name" ;;
+              py)                 echo "$verb $name" ;;
+              css|scss|sass)      echo "$verb styles for $name" ;;
+              sql)                echo "$verb $name migration" ;;
+              sh|bash)            echo "$verb $name script" ;;
+              Dockerfile|docker*) echo "$verb Dockerfile" ;;
+              *)                  echo "$verb $basename" ;;
+            esac
+          }
+
+          # ------------------------------------------------------------------ #
+          # Loop over every unstaged/untracked change, one commit per file      #
+          # ------------------------------------------------------------------ #
+          git status --porcelain | while IFS= read -r line; do
+            status="${line:0:2}"
+            file="${line:3}"
+
+            # Strip leading/trailing whitespace and quotes from filename
+            file="$(echo "$file" | sed 's/^"//;s/"$//' | xargs)"
+
+            # Skip empty lines
+            [[ -z "$file" ]] && continue
+
+            # Determine single-char status code (unstaged takes priority)
+            s="${status:1:1}"
+            [[ "$s" == " " ]] && s="${status:0:1}"
+
+            # Stage just this file
+            git add -- "$file" 2>/dev/null || true
+
+            # Only commit if staging actually added something
+            if ! git diff --cached --quiet; then
+              msg="$(generate_message "$file" "$s")"
+              git commit -m "$msg"
+              echo "✔ committed: $msg"
+            fi
+          done
+
+      # ── 5. Push all new commits to remote ─────────────────────────────────
+      - name: Push commits
+        if: steps.check.outputs.changed == 'true'
+        run: git push origin HEAD
