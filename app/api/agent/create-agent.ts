@@ -40,15 +40,30 @@ export async function createAgent(): Promise<ReturnType<typeof createReactAgent>
     return agent;
   }
 
-  if (!process.env.OPENAI_API_KEY) {
-    throw new Error("I need an OPENAI_API_KEY in your .env file to power my intelligence.");
+  const openRouterApiKey = process.env.OPENROUTER_API_KEY;
+  const openAIApiKey = process.env.OPENAI_API_KEY;
+  const apiKey = openRouterApiKey || openAIApiKey;
+
+  if (!apiKey) {
+    throw new Error(
+      "I need either OPENROUTER_API_KEY or OPENAI_API_KEY in your .env file to power my intelligence.",
+    );
   }
 
   const { agentkit, walletProvider } = await prepareAgentkitAndWalletProvider();
 
   try {
     // Initialize LLM: https://platform.openai.com/docs/models#gpt-4o
-    const llm = new ChatOpenAI({ model: "gpt-4o-mini" });
+    // If using OpenRouter, we default to "openai/gpt-4o-mini"
+    const model = process.env.AI_MODEL || (openRouterApiKey ? "nvidia/nemotron-3-super-120b-a12b:free" : "nemotron-3-super-120b-a12b:free");
+    const baseURL =
+      process.env.AI_BASE_URL || (openRouterApiKey ? "https://openrouter.ai/api/v1" : undefined);
+
+    const llm = new ChatOpenAI({
+      model,
+      openAIApiKey: apiKey,
+      configuration: baseURL ? { baseURL } : undefined,
+    });
 
     const tools = await getLangChainTools(agentkit);
     const memory = new MemorySaver();
